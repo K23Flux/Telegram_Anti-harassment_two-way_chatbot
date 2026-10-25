@@ -22,6 +22,17 @@ class Config:
     
     MAX_MESSAGES_PER_MINUTE = int(os.getenv('MAX_MESSAGES_PER_MINUTE', '30'))
 
+    # Cloudflare Turnstile 验证（三项都填了才启用，否则只用算术题）
+    TURNSTILE_SITE_KEY = os.getenv('TURNSTILE_SITE_KEY', '').strip()
+    TURNSTILE_SECRET_KEY = os.getenv('TURNSTILE_SECRET_KEY', '').strip()
+    # 验证页面的公网地址（https），由反代转到下面的监听端口
+    VERIFY_WEBAPP_URL = os.getenv('VERIFY_WEBAPP_URL', '').strip()
+    WEB_LISTEN_HOST = os.getenv('WEB_LISTEN_HOST', '0.0.0.0')
+    WEB_LISTEN_PORT = int(os.getenv('WEB_LISTEN_PORT', '8080'))
+
+    def turnstile_enabled(self) -> bool:
+        return bool(self.TURNSTILE_SITE_KEY and self.TURNSTILE_SECRET_KEY and self.VERIFY_WEBAPP_URL)
+
     @classmethod
     def validate(cls):
         if not cls.BOT_TOKEN:

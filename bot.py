@@ -15,6 +15,21 @@ async def post_init(app: Application):
     print(f"Bot Username: {config.BOT_USERNAME} 已设置")
     await register_bot_commands(app)
 
+    if config.turnstile_enabled():
+        from handlers.user_handler import complete_turnstile_verification
+        from services.turnstile_web import start_web_server
+        app.bot_data["turnstile_web_runner"] = await start_web_server(
+            app, complete_turnstile_verification
+        )
+    else:
+        logging.info("未配置 Turnstile，人机验证只用算术题")
+
+
+async def post_shutdown(app: Application):
+    runner = app.bot_data.pop("turnstile_web_runner", None)
+    if runner is not None:
+        await runner.cleanup()
+
 def main():
     logging.basicConfig(
         format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
@@ -30,7 +45,7 @@ def main():
     db_manager = DatabaseManager(config.DATABASE_PATH)
     loop.run_until_complete(db_manager.initialize())
 
-    app = Application.builder().token(config.BOT_TOKEN).post_init(post_init).build()
+    app = Application.builder().token(config.BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
 
     register_handlers(app)
     app.add_error_handler(error_handler)

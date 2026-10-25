@@ -2,10 +2,11 @@ import logging
 
 from telegram import ReplyParameters, Update
 from telegram.error import BadRequest
-from telegram.ext import ContextTypes
+from telegram.ext import CallbackContext, ContextTypes
 from database import models as db
 from services.verification import (
     check_typed_answer,
+    clear_verification,
     create_verification,
     get_pending_verification_message,
     is_verification_pending,
@@ -13,6 +14,7 @@ from services.verification import (
 from services.thread_manager import get_or_create_thread
 from services.media_group_buffer import (
     enqueue_message,
+    enqueue_serialized,
     has_active_queue,
     replace_buffered_update,
 )
@@ -166,11 +168,10 @@ async def _handle_new_messages(updates, context: ContextTypes.DEFAULT_TYPE):
             if has_pending and not is_expired:
                 verification_data = get_pending_verification_message(user.id)
                 if verification_data:
-                    question, keyboard = verification_data
+                    prompt, keyboard = verification_data
                     await message.reply_text(
                         "您还有未完成的人机验证，消息先帮您存着，验证通过后再转发。\n\n"
-                        "请直接回复下面算式的结果（只发数字）：\n\n"
-                        f"{question}",
+                        + prompt,
                         reply_markup=keyboard,
                     )
                     return
@@ -466,3 +467,43 @@ async def _handle_edited_message_now(
                 allow_sending_without_reply=True,
             ),
         )
+
+
+async def complete_turnstile_verification(application, user_id: int) -> str:
+    """网页验证通过后调用：标记通过，并把验证前存着的消息按顺序转出去。
+
+    返回状态：ok / already / unknown（没给机器人发过消息）/ blocked。
+    转发放进该用户的串行队列里，和他新发的消息不会乱序。
+    """
+    is_blocked, _ = await db.is_blacklisted(user_id)
+    if is_blocked:
+        return "blocked"
+    user_data = await db.get_user(user_id)
+    if not user_data:
+        return "unknown"
+    if user_data.get("is_verified"):
+        clear_verification(user_id)
+        return "already"
+
+    await db.update_user_verification(user_id, is_verified=True)
+    clear_verification(user_id)
+
+    context = CallbackContext(application, chat_id=user_id, user_id=user_id)
+
+    async def forward_after_verification():
+        had_pending = bool(_pending_batches(context))
+        await context.bot.send_message(user_id, "验证成功！")
+        if not had_pending:
+            await context.bot.send_message(user_id, "现在您可以发送消息了！")
+            return
+        if not await _forward_pending_batches(context, user_id):
+            await context.bot.send_message(
+                user_id,
+                "验证已完成，但之前的消息暂时传递失败；消息已保留，"
+                "您下次发送消息时会自动重试。",
+            )
+
+    if not enqueue_serialized(context, user_id, forward_after_verification):
+        logger.warning("用户 %s 网页验证通过，但队列已满，待转发消息留到下次发送时处理", user_id)
+        await context.bot.send_message(user_id, "验证成功！请重新发送一条消息。")
+    return "ok"

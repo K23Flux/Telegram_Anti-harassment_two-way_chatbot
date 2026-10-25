@@ -10,7 +10,7 @@ Fork 自 [Hamster-Prime/Telegram_Anti-harassment_two-way_chatbot](https://github
 
 - 直接给机器人发消息即可。文字、图片、视频、相册、文件、语音、圆形视频、贴纸、位置、联系人、投票都能转发。
 - 编辑已经发出的消息，你那边的那条会同步更新。
-- **人机验证**：第一次发消息前要回答一道随机生成的算术题（如 `37 + 48 = ?`），直接回复数字，没有按钮可点，也没有固定题库可查。验证通过后，之前发的消息会自动补发（最多保留最近 10 批）。累计答错 3 次会被临时封禁，题目超时重新出题也不清零。临时封禁后可答一道解封题，答错直接永久封禁。
+- **人机验证**：配置了 Cloudflare Turnstile 时，新用户第一次发消息会收到「点我验证」按钮，以 Telegram 小程序打开验证页，过了 Turnstile 即通过；页面会核对 Telegram 签名的用户身份，链接转给别人代过无效。页面打不开时可以点「改答算术题」，改为回复一道随机算式的结果（如 `37 + 48 = ?`）。没配 Turnstile 时只用算术题。验证通过后，之前发的消息会自动补发（最多保留最近 10 批）。算术题累计答错 3 次会被临时封禁，超时重新出题也不清零；临时封禁后可答一道解封题，答错直接永久封禁。
 - **自助解封**：被临时封禁的人再发消息时会收到一道解封题，答对就解封，答错转为永久封禁。永久封禁的人不能自助解封。
 - **速率限制**：每分钟超过 30 条，超出的消息不转发，机器人提醒一次。不会因此封人。
 
@@ -101,7 +101,10 @@ docker compose pull && docker compose up -d
 | `VERIFICATION_ENABLED` | 新用户是否要先答验证题 | `true` |
 | `AUTO_UNBLOCK_ENABLED` | 临时封禁的用户能否答题自助解封 | `true` |
 | `VERIFICATION_TIMEOUT` | 验证题 / 解封题的有效期（秒） | `300` |
-| `MAX_VERIFICATION_ATTEMPTS` | 验证最多答错几次，超过就临时封禁 | `3` |
+| `MAX_VERIFICATION_ATTEMPTS` | 算术题最多累计答错几次，超过就临时封禁 | `3` |
+| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile 的两个 Key，和 `VERIFY_WEBAPP_URL` 都填了才启用 | 空 |
+| `VERIFY_WEBAPP_URL` | 验证页的公网地址（https，以 `/` 结尾），反代到容器的 `WEB_LISTEN_PORT` | 空 |
+| `WEB_LISTEN_HOST` / `WEB_LISTEN_PORT` | 容器内验证页的监听地址和端口 | `0.0.0.0` / `8080` |
 | `MAX_MESSAGES_PER_MINUTE` | 每人每分钟最多转发几条 | `30` |
 | `MAX_WORKERS` | 消息处理并发数，一般不用改 | `5` |
 | `DATABASE_PATH` | 数据库路径（容器内） | `./data/bot.db` |
@@ -143,7 +146,8 @@ handlers/
 services/
   message_relay.py     双向复制消息、编辑同步、回复关系
   media_group_buffer.py  相册合并与按用户排队
-  verification.py      人机验证
+  verification.py      人机验证（Turnstile / 算术题）
+  turnstile_web.py     Turnstile 验证页和核验接口
   challenges.py        本地题库
   blacklist.py         拉黑 / 解封 / 列表
   error_notifier.py    出错提醒

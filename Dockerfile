@@ -14,4 +14,6 @@ COPY handlers ./handlers
 COPY services ./services
 COPY utils ./utils
 
+EXPOSE 8080
+
 CMD ["python", "bot.py"]

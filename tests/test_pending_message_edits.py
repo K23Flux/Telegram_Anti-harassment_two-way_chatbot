@@ -28,6 +28,7 @@ def _load_user_handler(monkeypatch):
         monkeypatch,
         "services.verification",
         check_typed_answer=AsyncMock(return_value=("not_answer", "")),
+        clear_verification=lambda user_id: None,
         create_verification=AsyncMock(),
         is_verification_pending=lambda user_id: (False, False),
         get_pending_verification_message=lambda user_id: None,

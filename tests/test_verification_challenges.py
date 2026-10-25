@@ -156,3 +156,29 @@ async def test_typed_unblock_answer(monkeypatch):
     reply, ok = await blacklist.verify_unblock_text(42, str(int(_solve(question)) + 1))
     assert ok is False and "永久" in reply
     assert blacklist.db.add_to_blacklist.await_args.kwargs["permanent"] is True
+
+
+@pytest.mark.asyncio
+async def test_turnstile_is_default_when_configured(monkeypatch, verification):
+    monkeypatch.setattr(verification.config, "TURNSTILE_SITE_KEY", "site")
+    monkeypatch.setattr(verification.config, "TURNSTILE_SECRET_KEY", "secret")
+    monkeypatch.setattr(verification.config, "VERIFY_WEBAPP_URL", "https://verify.example.com/")
+
+    text, keyboard = await verification.create_verification(42)
+
+    buttons = [button for row in keyboard.inline_keyboard for button in row]
+    assert buttons[0].web_app.url == "https://verify.example.com/"
+    assert buttons[1].callback_data == verification.SWITCH_TO_MATH_CALLBACK
+    # 等 Turnstile 时发数字不算作答
+    status, _ = await verification.check_typed_answer(42, "12")
+    assert status == "not_answer"
+
+    text, keyboard = await verification.create_verification(42, "math")
+    assert keyboard is None and "= ?" in text
+
+
+@pytest.mark.asyncio
+async def test_math_only_when_turnstile_not_configured(monkeypatch, verification):
+    monkeypatch.setattr(verification.config, "TURNSTILE_SITE_KEY", "")
+    text, keyboard = await verification.create_verification(42)
+    assert keyboard is None and "= ?" in text

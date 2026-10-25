@@ -11,6 +11,7 @@ from services.blacklist import (
     unblock_user,
 )
 from database import models as db
+from services.verification import SWITCH_TO_MATH_CALLBACK, create_verification
 from services.thread_manager import build_user_info_card_keyboard
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,21 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data or ""
     user_id = query.from_user.id
+
+    # ---- 用户按钮：Turnstile 页面打不开，改答算术题 ----
+    if data == SWITCH_TO_MATH_CALLBACK:
+        await query.answer()
+        user_data = await db.get_user(user_id)
+        if user_data and user_data.get("is_verified"):
+            await query.edit_message_text(text="您已通过验证，可以直接发送消息。", reply_markup=None)
+            return
+        is_blocked, _ = await db.is_blacklisted(user_id)
+        if is_blocked:
+            await query.edit_message_text(text="您当前处于封禁状态，请重新发一条消息按提示操作。", reply_markup=None)
+            return
+        text, _ = await create_verification(user_id, "math")
+        await query.edit_message_text(text=text, reply_markup=None)
+        return
 
     # ---- 旧版验证 / 解封题的按钮：已改成直接回复数字，旧消息上的按钮点了只提示 ----
     if data.startswith("verify:") or data.startswith("unblock_"):

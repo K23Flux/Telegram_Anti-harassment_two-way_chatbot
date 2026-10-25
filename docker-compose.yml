@@ -5,6 +5,9 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    # 用 Turnstile 验证时，把验证页端口只开在本机，由 Caddy / Nginx 反代出去
+    ports:
+      - "127.0.0.1:18080:8080"
     volumes:
       - ./data:/app/data
     logging:

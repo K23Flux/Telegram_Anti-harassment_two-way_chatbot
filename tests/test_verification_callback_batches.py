@@ -31,6 +31,7 @@ def _load_user_handler(monkeypatch, check_result):
         monkeypatch,
         "services.verification",
         check_typed_answer=check,
+        clear_verification=lambda user_id: None,
         create_verification=AsyncMock(return_value=("new question", None)),
         is_verification_pending=lambda user_id: (True, False),
         get_pending_verification_message=lambda user_id: ("pending question", None),
@@ -153,6 +154,12 @@ async def test_old_verification_buttons_only_say_expired(monkeypatch, data):
     handlers_package = _stub_module(monkeypatch, "handlers")
     handlers_package.__path__ = []
     _stub_module(monkeypatch, "services.thread_manager", build_user_info_card_keyboard=AsyncMock())
+    _stub_module(
+        monkeypatch,
+        "services.verification",
+        SWITCH_TO_MATH_CALLBACK="verify_math",
+        create_verification=AsyncMock(),
+    )
     database_package = _stub_module(monkeypatch, "database")
     database_package.__path__ = []
     database_models = _stub_module(monkeypatch, "database.models", is_admin=AsyncMock())
@@ -173,3 +180,113 @@ async def test_old_verification_buttons_only_say_expired(monkeypatch, data):
     assert "已失效" in query.edit_message_text.await_args.kwargs["text"]
     database_models.is_admin.assert_not_awaited()
 
+
+
+def _fake_application(pending=None):
+    from collections import defaultdict
+
+    application = SimpleNamespace(
+        bot=SimpleNamespace(send_message=AsyncMock()),
+        user_data=defaultdict(dict),
+        chat_data=defaultdict(dict),
+        bot_data={},
+    )
+    if pending is not None:
+        application.user_data[42]["pending_updates"] = pending
+    return application
+
+
+
+@pytest.mark.asyncio
+async def test_web_verification_marks_user_and_forwards_pending(monkeypatch):
+    user_handler, _ = _load_user_handler(monkeypatch, ("not_answer", ""))
+    monkeypatch.setattr(user_handler.db, "is_blacklisted", AsyncMock(return_value=(False, False)))
+    monkeypatch.setattr(user_handler.db, "update_user_verification", AsyncMock())
+    clear = []
+    monkeypatch.setattr(user_handler, "clear_verification", clear.append)
+    first, second = [object()], [object()]
+    application = _fake_application([first, second])
+    forwarded = []
+
+    async def record_forward(batch, context, user_id):
+        assert context.user_data is application.user_data[42]
+        forwarded.append(batch)
+        return True
+
+    monkeypatch.setattr(user_handler, "_forward_verified_messages", record_forward)
+    queued = []
+
+    def enqueue(context, conversation_id, callback, **kwargs):
+        queued.append(callback)
+        return True
+
+    monkeypatch.setattr(user_handler, "enqueue_serialized", enqueue)
+
+    status = await user_handler.complete_turnstile_verification(application, 42)
+    await queued[0]()
+
+    assert status == "ok"
+    user_handler.db.update_user_verification.assert_awaited_once_with(42, is_verified=True)
+    assert clear == [42]
+    assert forwarded == [first, second]
+    application.bot.send_message.assert_awaited_once_with(42, "验证成功！")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("blocked", "user", "expected"),
+    [
+        ((True, False), {"is_verified": False}, "blocked"),
+        ((False, False), None, "unknown"),
+        ((False, False), {"is_verified": True}, "already"),
+    ],
+)
+async def test_web_verification_edge_cases(monkeypatch, blocked, user, expected):
+    user_handler, _ = _load_user_handler(monkeypatch, ("not_answer", ""))
+    monkeypatch.setattr(user_handler.db, "is_blacklisted", AsyncMock(return_value=blocked))
+    monkeypatch.setattr(user_handler.db, "get_user", AsyncMock(return_value=user))
+    monkeypatch.setattr(user_handler.db, "update_user_verification", AsyncMock())
+    monkeypatch.setattr(user_handler, "clear_verification", lambda user_id: None)
+
+    status = await user_handler.complete_turnstile_verification(_fake_application(), 42)
+
+    assert status == expected
+    user_handler.db.update_user_verification.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_switch_to_math_button_sends_math_question(monkeypatch):
+    handlers_package = _stub_module(monkeypatch, "handlers")
+    handlers_package.__path__ = []
+    _stub_module(monkeypatch, "services.thread_manager", build_user_info_card_keyboard=AsyncMock())
+    create = AsyncMock(return_value=("算术题 12 + 30 = ?", None))
+    _stub_module(
+        monkeypatch,
+        "services.verification",
+        SWITCH_TO_MATH_CALLBACK="verify_math",
+        create_verification=create,
+    )
+    database_package = _stub_module(monkeypatch, "database")
+    database_package.__path__ = []
+    database_models = _stub_module(
+        monkeypatch,
+        "database.models",
+        get_user=AsyncMock(return_value={"is_verified": False}),
+        is_blacklisted=AsyncMock(return_value=(False, False)),
+        is_admin=AsyncMock(),
+    )
+    database_package.models = database_models
+    callback_handler = _load(
+        monkeypatch, "handlers/callback_handler.py", "handlers.callback_handler_math_test"
+    )
+    query = SimpleNamespace(
+        answer=AsyncMock(),
+        data="verify_math",
+        from_user=SimpleNamespace(id=42),
+        edit_message_text=AsyncMock(),
+    )
+
+    await callback_handler.handle_callback(SimpleNamespace(callback_query=query), SimpleNamespace())
+
+    create.assert_awaited_once_with(42, "math")
+    assert query.edit_message_text.await_args.kwargs["text"] == "算术题 12 + 30 = ?"
