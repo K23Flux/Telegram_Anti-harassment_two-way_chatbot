@@ -1,18 +1,17 @@
 import importlib.util
 from pathlib import Path
+import re
 import sys
-from types import ModuleType
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
+
+from services import challenges
 
 
 @pytest.fixture
 def verification(monkeypatch):
-    challenges_module = ModuleType("services.challenges")
-    challenges_module.random_challenge = Mock()
-    monkeypatch.setitem(sys.modules, "services.challenges", challenges_module)
-
+    monkeypatch.setitem(sys.modules, "services.challenges", challenges)
     module_path = Path(__file__).resolve().parents[1] / "services" / "verification.py"
     spec = importlib.util.spec_from_file_location(
         "services.verification_under_test",
@@ -21,95 +20,139 @@ def verification(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
 
-    module.pending_verifications.clear()
+    monkeypatch.setattr(module.config, "MAX_VERIFICATION_ATTEMPTS", 3)
+    monkeypatch.setattr(module.config, "VERIFICATION_TIMEOUT", 300)
+    monkeypatch.setattr(module.db, "update_user_verification", AsyncMock())
+    monkeypatch.setattr(module.db, "add_to_blacklist", AsyncMock())
     yield module
     module.pending_verifications.clear()
+    module.failed_attempts.clear()
+
+
+def _solve(question: str) -> str:
+    a, op, b = re.match(r"(\d+) ([+\-×]) (\d+) = \?", question).groups()
+    a, b = int(a), int(b)
+    return str({"+": a + b, "-": a - b, "×": a * b}[op])
+
+
+def test_random_challenge_answers_are_correct_and_non_negative():
+    for _ in range(500):
+        challenge = challenges.random_challenge()
+        assert challenge["correct_answer"] == _solve(challenge["question"])
+        assert int(challenge["correct_answer"]) >= 0
+        assert "options" not in challenge
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("42", "42"),
+        (" 42 ", "42"),
+        ("４２", "42"),
+        ("4 2", "42"),
+        ("042", "42"),
+        ("42。", "42"),
+        ("abc", None),
+        ("42元", None),
+        ("http://t.me/42", None),
+        ("", None),
+        (None, None),
+        ("1234567", None),
+    ],
+)
+def test_parse_numeric_answer(text, expected):
+    assert challenges.parse_numeric_answer(text) == expected
 
 
 @pytest.mark.asyncio
-async def test_stale_challenge_does_not_consume_attempt(
-    monkeypatch,
-    verification,
-):
-    challenges = [
-        {
-            "question": "first question",
-            "correct_answer": "first correct",
-            "options": ["first wrong", "first correct"],
-        },
-        {
-            "question": "second question",
-            "correct_answer": "second correct",
-            "options": ["second correct", "second wrong"],
-        },
-    ]
-    monkeypatch.setattr(
-        verification,
-        "random_challenge",
-        Mock(side_effect=challenges),
-    )
-    blacklist = AsyncMock()
-    monkeypatch.setattr(verification.db, "add_to_blacklist", blacklist)
+async def test_correct_typed_answer_verifies_user(verification):
+    text, markup = await verification.create_verification(42)
+    question = verification.pending_verifications[42]["question"]
+    assert question in text
+    assert markup is None
 
-    _, first_keyboard = await verification.create_verification(42)
-    first_data = first_keyboard.inline_keyboard[0][0].callback_data
-    _, first_challenge_id, first_index = first_data.split(":")
+    status, _ = await verification.check_typed_answer(42, _solve(question))
 
-    first_result = await verification.verify_answer(
-        42,
-        first_challenge_id,
-        int(first_index),
-    )
-    current = verification.pending_verifications[42]
-    attempts_after_first_answer = current["attempts"]
-
-    stale_result = await verification.verify_answer(
-        42,
-        first_challenge_id,
-        int(first_index),
-    )
-
-    assert first_result[0] is False
-    assert first_result[3] is not None
-    assert attempts_after_first_answer == 1
-    assert stale_result[4] is True
-    assert verification.pending_verifications[42] is current
-    assert current["attempts"] == 1
-    blacklist.assert_not_awaited()
+    assert status == "success"
+    verification.db.update_user_verification.assert_awaited_once_with(42, is_verified=True)
+    assert 42 not in verification.pending_verifications
 
 
 @pytest.mark.asyncio
-async def test_keyboard_uses_option_index_and_current_challenge_id(
-    monkeypatch,
-    verification,
-):
-    challenge = {
-        "question": "choose",
-        "correct_answer": "a very long answer with : and _",
-        "options": ["a very long answer with : and _", "other"],
-    }
-    monkeypatch.setattr(
-        verification,
-        "random_challenge",
-        Mock(return_value=challenge),
-    )
-    update_verification = AsyncMock()
-    monkeypatch.setattr(
-        verification.db,
-        "update_user_verification",
-        update_verification,
-    )
+async def test_non_numeric_text_is_not_an_attempt(verification):
+    await verification.create_verification(42)
 
-    _, keyboard = await verification.create_verification(42)
-    callback_data = keyboard.inline_keyboard[0][0].callback_data
-    _, challenge_id, option_index = callback_data.split(":")
+    status, _ = await verification.check_typed_answer(42, "加我微信 abc123")
 
-    result = await verification.verify_answer(
-        42,
-        challenge_id,
-        int(option_index),
-    )
+    assert status == "not_answer"
+    assert verification.failed_attempts.get(42, 0) == 0
+    assert 42 in verification.pending_verifications
 
-    assert len(callback_data.encode()) <= 64
-    assert result[0] is True
-    update_verification.assert_awaited_once_with(42, is_verified=True)
+
+@pytest.mark.asyncio
+async def test_no_pending_question_means_not_an_answer(verification):
+    status, _ = await verification.check_typed_answer(42, "12")
+    assert status == "not_answer"
+
+
+@pytest.mark.asyncio
+async def test_wrong_answers_then_ban(verification):
+    await verification.create_verification(42)
+
+    for remaining in (2, 1):
+        question = verification.pending_verifications[42]["question"]
+        wrong = str(int(_solve(question)) + 1)
+        status, reply = await verification.check_typed_answer(42, wrong)
+        assert status == "wrong"
+        assert f"还有 {remaining} 次" in reply
+        assert verification.pending_verifications[42]["question"] in reply
+
+    question = verification.pending_verifications[42]["question"]
+    status, _ = await verification.check_typed_answer(42, str(int(_solve(question)) + 1))
+
+    assert status == "banned"
+    verification.db.add_to_blacklist.assert_awaited_once()
+    assert 42 not in verification.pending_verifications
+    assert 42 not in verification.failed_attempts
+
+
+@pytest.mark.asyncio
+async def test_timeout_does_not_reset_failed_attempts(verification):
+    await verification.create_verification(42)
+    question = verification.pending_verifications[42]["question"]
+    await verification.check_typed_answer(42, str(int(_solve(question)) + 1))
+
+    verification.pending_verifications[42]["created_at"] -= 10_000
+    assert verification.get_pending_verification_message(42) is None
+
+    await verification.create_verification(42)
+    assert verification.failed_attempts[42] == 1
+
+
+@pytest.mark.asyncio
+async def test_typed_unblock_answer(monkeypatch):
+    from services import blacklist
+
+    monkeypatch.setattr(blacklist.db, "is_blacklisted", AsyncMock(return_value=(True, False)))
+    monkeypatch.setattr(blacklist.db, "remove_from_blacklist", AsyncMock())
+    monkeypatch.setattr(blacklist.db, "set_user_blacklist_strikes", AsyncMock())
+    monkeypatch.setattr(blacklist.db, "add_to_blacklist", AsyncMock())
+    blacklist.pending_unblocks.clear()
+
+    text, markup = await blacklist.start_unblock_process(42)
+    assert markup is None and blacklist.has_pending_unblock(42)
+    question = blacklist.pending_unblocks[42]["question"]
+    assert question in text
+
+    reply, ok = await blacklist.verify_unblock_text(42, "不是数字")
+    assert reply is None and ok is False and blacklist.has_pending_unblock(42)
+
+    reply, ok = await blacklist.verify_unblock_text(42, _solve(question))
+    assert ok is True
+    blacklist.db.remove_from_blacklist.assert_awaited_once_with(42)
+
+    await blacklist.start_unblock_process(42)
+    question = blacklist.pending_unblocks[42]["question"]
+    reply, ok = await blacklist.verify_unblock_text(42, str(int(_solve(question)) + 1))
+    assert ok is False and "永久" in reply
+    assert blacklist.db.add_to_blacklist.await_args.kwargs["permanent"] is True

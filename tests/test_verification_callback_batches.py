@@ -1,4 +1,5 @@
-import asyncio
+"""验证改成手打数字之后：答对把之前存着的消息按顺序转出去；旧按钮只提示失效。"""
+
 import importlib.util
 from pathlib import Path
 import sys
@@ -16,117 +17,127 @@ def _stub_module(monkeypatch, name, **attributes):
     return module
 
 
-def _load_callback_handler(monkeypatch):
-    handlers_package = _stub_module(monkeypatch, "handlers")
-    handlers_package.__path__ = []
+def _load(monkeypatch, relative_path, module_name):
+    module_path = Path(__file__).resolve().parents[1] / relative_path
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
-    forward = AsyncMock()
-    _stub_module(
-        monkeypatch,
-        "handlers.user_handler",
-        _forward_verified_messages=forward,
-    )
-    verify = AsyncMock(
-        return_value=(True, "verification passed", False, None, False)
-    )
+
+def _load_user_handler(monkeypatch, check_result):
+    check = AsyncMock(return_value=check_result)
     _stub_module(
         monkeypatch,
         "services.verification",
-        verify_answer=verify,
+        check_typed_answer=check,
+        create_verification=AsyncMock(return_value=("new question", None)),
+        is_verification_pending=lambda user_id: (True, False),
+        get_pending_verification_message=lambda user_id: ("pending question", None),
     )
-    _stub_module(
-        monkeypatch,
-        "services.thread_manager",
-        build_user_info_card_keyboard=AsyncMock(),
+    _stub_module(monkeypatch, "services.thread_manager", get_or_create_thread=AsyncMock())
+    _stub_module(monkeypatch, "services.rate_limiter", rate_limiter=SimpleNamespace())
+    module = _load(monkeypatch, "handlers/user_handler.py", "tests.typed_verification_user_handler")
+    monkeypatch.setattr(module.config, "VERIFICATION_ENABLED", True)
+    monkeypatch.setattr(
+        module.rate_limiter,
+        "check_user_rate_limit",
+        AsyncMock(return_value=(False, False)),
+        raising=False,
     )
+    monkeypatch.setattr(module.db, "is_blacklisted", AsyncMock(return_value=(False, False)))
+    monkeypatch.setattr(module.db, "get_user", AsyncMock(return_value={"is_verified": False}))
+    monkeypatch.setattr(module.db, "update_user_profile", AsyncMock())
+    return module, check
 
-    database_package = _stub_module(monkeypatch, "database")
-    database_package.__path__ = []
-    database_models = _stub_module(monkeypatch, "database.models")
-    database_package.models = database_models
 
-    module_path = Path(__file__).resolve().parents[1] / "handlers" / "callback_handler.py"
-    spec = importlib.util.spec_from_file_location(
-        "handlers.callback_handler_under_test",
-        module_path,
+def _update(message_id, text):
+    user = SimpleNamespace(
+        id=42, username="u", first_name="U", last_name=None, language_code="zh"
     )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module, verify, forward
-
-
-class TaskRecordingApplication:
-    def __init__(self):
-        self.tasks = []
-
-    def create_task(self, coroutine, **kwargs):
-        task = asyncio.create_task(coroutine, name=kwargs.get("name"))
-        self.tasks.append(task)
-        return task
+    message = SimpleNamespace(
+        message_id=message_id, chat_id=42, text=text, reply_text=AsyncMock()
+    )
+    return SimpleNamespace(effective_message=message, effective_user=user)
 
 
 @pytest.mark.asyncio
-async def test_successful_verification_forwards_all_pending_batches_in_order(monkeypatch):
-    callback_handler, verify, forward = _load_callback_handler(monkeypatch)
+async def test_correct_answer_forwards_pending_batches_in_order(monkeypatch):
+    user_handler, check = _load_user_handler(monkeypatch, ("success", "验证成功！"))
     first_batch = [object()]
     second_batch = [object(), object()]
-    third_batch = [object()]
-    batches = [first_batch, second_batch, third_batch]
-    query = SimpleNamespace(
-        answer=AsyncMock(),
-        data="verify:challenge-success:2",
-        from_user=SimpleNamespace(id=42),
-        edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
-    )
-    update = SimpleNamespace(callback_query=query)
-    context = SimpleNamespace(user_data={"pending_updates": batches})
-    forwarded_batches = []
-    forwarding = False
+    context = SimpleNamespace(user_data={"pending_updates": [first_batch, second_batch]})
+    forwarded = []
 
     async def record_forward(batch, forwarded_context, user_id):
-        nonlocal forwarding
-        assert forwarding is False
-        forwarding = True
-        await asyncio.sleep(0)
-        forwarded_batches.append(batch)
-        assert forwarded_context is context
-        assert user_id == 42
-        forwarding = False
+        forwarded.append(batch)
+        return True
 
-    forward.side_effect = record_forward
+    monkeypatch.setattr(user_handler, "_forward_verified_messages", record_forward)
+    answer = _update(300, "57")
 
-    await callback_handler.handle_callback(update, context)
+    await user_handler._handle_new_messages([answer], context)
 
-    verify.assert_awaited_once_with(42, "challenge-success", 2)
-    assert forward.await_count == 3
-    assert forwarded_batches == batches
+    check.assert_awaited_once_with(42, "57")
+    assert forwarded == [first_batch, second_batch]
     assert "pending_updates" not in context.user_data
-    query.message.reply_text.assert_not_awaited()
+    answer.effective_message.reply_text.assert_awaited_once_with("验证成功！")
+
+
+@pytest.mark.asyncio
+async def test_wrong_answer_is_not_queued_for_forwarding(monkeypatch):
+    user_handler, _ = _load_user_handler(monkeypatch, ("wrong", "答案错误"))
+    context = SimpleNamespace(user_data={})
+    answer = _update(300, "1")
+
+    await user_handler._handle_new_messages([answer], context)
+
+    assert "pending_updates" not in context.user_data
+    answer.effective_message.reply_text.assert_awaited_once_with("答案错误")
+
+
+@pytest.mark.asyncio
+async def test_ban_drops_messages_waiting_for_verification(monkeypatch):
+    user_handler, _ = _load_user_handler(monkeypatch, ("banned", "封禁"))
+    context = SimpleNamespace(user_data={"pending_updates": [[object()]]})
+
+    await user_handler._handle_new_messages([_update(300, "1")], context)
+
+    assert "pending_updates" not in context.user_data
+
+
+@pytest.mark.asyncio
+async def test_unanswered_spam_keeps_only_recent_batches(monkeypatch):
+    user_handler, _ = _load_user_handler(monkeypatch, ("not_answer", ""))
+    context = SimpleNamespace(user_data={})
+
+    for message_id in range(1, 31):
+        await user_handler._handle_new_messages([_update(message_id, "广告")], context)
+
+    batches = context.user_data["pending_updates"]
+    assert len(batches) == user_handler.MAX_PENDING_BATCHES
+    assert batches[-1][0].effective_message.message_id == 30
 
 
 @pytest.mark.asyncio
 async def test_failed_batch_keeps_requeued_current_batch_and_unprocessed_tail(monkeypatch):
-    callback_handler, _, forward = _load_callback_handler(monkeypatch)
+    user_handler, _ = _load_user_handler(monkeypatch, ("not_answer", ""))
     current_batch = [object()]
     second_batch = [object()]
     third_batch = [object()]
     requeued_current = [object()]
     context = SimpleNamespace(
-        user_data={
-            "pending_updates": [current_batch, second_batch, third_batch],
-        },
+        user_data={"pending_updates": [current_batch, second_batch, third_batch]},
     )
 
     async def fail_after_requeue(batch, forwarded_context, user_id):
         assert batch == current_batch
-        assert user_id == 42
         forwarded_context.user_data["pending_updates"] = [requeued_current]
         return False
 
-    forward.side_effect = fail_after_requeue
+    monkeypatch.setattr(user_handler, "_forward_verified_messages", fail_after_requeue)
 
-    forwarded = await callback_handler._forward_pending_batches(context, 42)
+    forwarded = await user_handler._forward_pending_batches(context, 42)
 
     assert forwarded is False
     assert context.user_data["pending_updates"] == [
@@ -137,50 +148,28 @@ async def test_failed_batch_keeps_requeued_current_batch_and_unprocessed_tail(mo
 
 
 @pytest.mark.asyncio
-async def test_verification_callback_runs_through_real_async_serialized_queue(monkeypatch):
-    callback_handler, verify, forward = _load_callback_handler(monkeypatch)
-    application = TaskRecordingApplication()
-    verification_started = asyncio.Event()
-    release_verification = asyncio.Event()
-    pending_batch = [object()]
+@pytest.mark.parametrize("data", ["verify:abc:1", "unblock_2"])
+async def test_old_verification_buttons_only_say_expired(monkeypatch, data):
+    handlers_package = _stub_module(monkeypatch, "handlers")
+    handlers_package.__path__ = []
+    _stub_module(monkeypatch, "services.thread_manager", build_user_info_card_keyboard=AsyncMock())
+    database_package = _stub_module(monkeypatch, "database")
+    database_package.__path__ = []
+    database_models = _stub_module(monkeypatch, "database.models", is_admin=AsyncMock())
+    database_package.models = database_models
+    callback_handler = _load(
+        monkeypatch, "handlers/callback_handler.py", "handlers.callback_handler_under_test"
+    )
     query = SimpleNamespace(
         answer=AsyncMock(),
-        data="verify:challenge-queued:1",
+        data=data,
         from_user=SimpleNamespace(id=42),
         edit_message_text=AsyncMock(),
-        message=SimpleNamespace(reply_text=AsyncMock()),
-    )
-    update = SimpleNamespace(callback_query=query)
-    context = SimpleNamespace(
-        user_data={"pending_updates": [pending_batch]},
-        bot_data={},
-        application=application,
     )
 
-    async def delayed_verification(user_id, challenge_id, option_index):
-        assert (user_id, challenge_id, option_index) == (
-            42,
-            "challenge-queued",
-            1,
-        )
-        verification_started.set()
-        await release_verification.wait()
-        return True, "verification passed", False, None, False
-
-    verify.side_effect = delayed_verification
-
-    await callback_handler.handle_callback(update, context)
-    await asyncio.wait_for(verification_started.wait(), timeout=1)
+    await callback_handler.handle_callback(SimpleNamespace(callback_query=query), SimpleNamespace())
 
     query.answer.assert_awaited_once()
-    assert len(application.tasks) == 1
-    assert application.tasks[0].done() is False
-    forward.assert_not_awaited()
+    assert "已失效" in query.edit_message_text.await_args.kwargs["text"]
+    database_models.is_admin.assert_not_awaited()
 
-    release_verification.set()
-    await asyncio.gather(*application.tasks)
-
-    verify.assert_awaited_once_with(42, "challenge-queued", 1)
-    forward.assert_awaited_once_with(pending_batch, context, 42)
-    assert "pending_updates" not in context.user_data
-    assert context.bot_data["message_relay_media_groups"] == {}

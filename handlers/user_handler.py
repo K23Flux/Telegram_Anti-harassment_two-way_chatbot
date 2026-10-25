@@ -4,7 +4,12 @@ from telegram import ReplyParameters, Update
 from telegram.error import BadRequest
 from telegram.ext import ContextTypes
 from database import models as db
-from services.verification import create_verification, is_verification_pending, get_pending_verification_message
+from services.verification import (
+    check_typed_answer,
+    create_verification,
+    get_pending_verification_message,
+    is_verification_pending,
+)
 from services.thread_manager import get_or_create_thread
 from services.media_group_buffer import (
     enqueue_message,
@@ -17,6 +22,8 @@ from config import config
 
 
 logger = logging.getLogger(__name__)
+
+MAX_PENDING_BATCHES = 10
 
 
 async def handle_invalid_thread(
@@ -90,7 +97,12 @@ async def _handle_new_messages(updates, context: ContextTypes.DEFAULT_TYPE):
             await message.reply_text("自动解封功能已禁用。请联系管理员进行申诉。")
             return
 
-        from services.blacklist import start_unblock_process
+        from services.blacklist import has_pending_unblock, start_unblock_process, verify_unblock_text
+        if has_pending_unblock(user.id):
+            reply, _ = await verify_unblock_text(user.id, getattr(message, "text", None))
+            if reply:
+                await message.reply_text(reply)
+                return
         response, keyboard = await start_unblock_process(user.id)
         if response and keyboard:
             await message.reply_text(response, reply_markup=keyboard)
@@ -127,6 +139,28 @@ async def _handle_new_messages(updates, context: ContextTypes.DEFAULT_TYPE):
         if not config.VERIFICATION_ENABLED:
             await db.update_user_verification(user.id, is_verified=True)
         else:
+            if len(updates) == 1:
+                status, reply = await check_typed_answer(
+                    user.id, getattr(message, "text", None)
+                )
+                if status == "success":
+                    await message.reply_text(reply)
+                    had_pending = bool(_pending_batches(context))
+                    forwarded = await _forward_pending_batches(context, user.id)
+                    if not had_pending:
+                        await message.reply_text("现在您可以发送消息了！")
+                    elif not forwarded:
+                        await message.reply_text(
+                            "验证已完成，但之前的消息暂时传递失败；消息已保留，"
+                            "您下次发送消息时会自动重试。"
+                        )
+                    return
+                if status in ("wrong", "banned"):
+                    if status == "banned":
+                        context.user_data.pop("pending_updates", None)
+                    await message.reply_text(reply)
+                    return
+
             _append_pending_batch(context, updates)
             has_pending, is_expired = is_verification_pending(user.id)
             if has_pending and not is_expired:
@@ -134,8 +168,9 @@ async def _handle_new_messages(updates, context: ContextTypes.DEFAULT_TYPE):
                 if verification_data:
                     question, keyboard = verification_data
                     await message.reply_text(
-                        "您还有未完成的人机验证，请先完成验证后再发送消息。\n\n"
-                        f"请完成人机验证: \n\n{question}",
+                        "您还有未完成的人机验证，消息先帮您存着，验证通过后再转发。\n\n"
+                        "请直接回复下面算式的结果（只发数字）：\n\n"
+                        f"{question}",
                         reply_markup=keyboard,
                     )
                     return
@@ -185,6 +220,9 @@ def _append_pending_batch(context: ContextTypes.DEFAULT_TYPE, updates) -> None:
     )
     batches = _pending_batches(context)
     batches.append(batch)
+    # 一直不答题的号（多半是广告）会不停发消息，只留最近几批，免得内存越堆越多
+    if len(batches) > MAX_PENDING_BATCHES:
+        del batches[:-MAX_PENDING_BATCHES]
     context.user_data["pending_updates"] = batches
 
 

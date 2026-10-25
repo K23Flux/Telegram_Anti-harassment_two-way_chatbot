@@ -7,11 +7,11 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 
 from config import config
 from database import models as db
-from services.challenges import random_challenge
+from services.challenges import parse_numeric_answer, random_challenge
 
 PER_PAGE = 5
 
-# 正在答解封题的用户：{user_id: {answer, question, options, created_at}}，只存在内存里
+# 正在答解封题的用户：{user_id: {answer, question, created_at}}，只存在内存里
 pending_unblocks = {}
 
 
@@ -31,14 +31,10 @@ async def unblock_user(user_id: int):
 # 用户自助解封
 # ---------------------------------------------------------------------------
 
-def _unblock_keyboard(options):
-    # 回调里只传选项序号，避免中文选项超出 64 字节的 callback_data 上限
-    return InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton(option, callback_data=f"unblock_{index}")
-            for index, option in enumerate(options)
-        ]
-    ])
+UNBLOCK_INTRO = (
+    "您已被暂时封禁。\n\n"
+    "如果是误操作，请直接回复下面算式的结果（只发数字）解封，只有一次机会，答错会永久封禁：\n\n"
+)
 
 
 def _pending_session(user_id: int):
@@ -49,40 +45,44 @@ def _pending_session(user_id: int):
     return session
 
 
+def has_pending_unblock(user_id: int) -> bool:
+    return _pending_session(user_id) is not None
+
+
 async def start_unblock_process(user_id: int):
-    """被拉黑的用户发消息时调用，返回 (提示文字, 按钮或 None)。"""
+    """被拉黑的用户发消息时调用，返回 (提示文字, None)。第二项保留给调用方当 reply_markup 用。"""
     _, is_permanent = await db.is_blacklisted(user_id)
     if is_permanent:
         return "您已被永久封禁，无法自助解封。", None
 
-    intro = "您已被暂时封禁。\n\n如果您认为这是误操作，请回答以下问题以自动解封：\n\n"
     session = _pending_session(user_id)
     if session:
-        return (
-            "您还有未完成的解封问题，请先作答。\n\n" + intro + session['question'],
-            _unblock_keyboard(session['options']),
-        )
+        return "您还有未完成的解封题，请先作答。\n\n" + UNBLOCK_INTRO + session['question'], None
 
     challenge = random_challenge()
     pending_unblocks[user_id] = {
         'answer': challenge['correct_answer'],
         'question': challenge['question'],
-        'options': challenge['options'],
         'created_at': time.time(),
     }
-    return intro + challenge['question'], _unblock_keyboard(challenge['options'])
+    return UNBLOCK_INTRO + challenge['question'], None
 
 
-async def verify_unblock_answer(user_id: int, option_index: int):
-    """返回 (提示文字, 是否解封成功)。答错一次直接转为永久封禁。"""
+async def verify_unblock_text(user_id: int, text):
+    """检查用户回复的解封答案，返回 (提示文字, 是否解封成功)；不是纯数字时返回 (None, False)。
+
+    答错一次直接转为永久封禁。
+    """
     session = _pending_session(user_id)
     if not session:
-        return "解封问题已过期，请重新发送一条消息获取新问题。", False
+        return "解封题已过期，请重新发送一条消息获取新题。", False
+
+    answer = parse_numeric_answer(text)
+    if answer is None:
+        return None, False
 
     del pending_unblocks[user_id]
-    options = session['options']
-    user_answer = options[option_index] if 0 <= option_index < len(options) else None
-    if user_answer == session['answer']:
+    if answer == session['answer']:
         await db.remove_from_blacklist(user_id)
         await db.set_user_blacklist_strikes(user_id, 0)
         return "解封成功！您现在可以正常发送消息了。", True
